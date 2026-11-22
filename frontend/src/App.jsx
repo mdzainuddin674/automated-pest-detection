@@ -1,16 +1,29 @@
-﻿import React, { useState, useEffect, useRef } from 'react';
+      import React, { useState, useEffect, useRef } from 'react';
 import { 
   ShieldAlert, Bug, Activity, Radio, Eye, UploadCloud, 
   Download, Film, Cpu, Terminal, ArrowRight, CheckCircle2,
-  Layers, Zap, BarChart3, ChevronLeft
+  Layers, Zap, BarChart3, ChevronLeft, X, RefreshCw, History, Volume2, Trash2
 } from 'lucide-react';
 import heroImg from './assets/aiforpestcontrol.webp';
 
 export default function App() {
   const [currentPage, setCurrentPage] = useState('landing'); // 'landing' | 'console'
   const [detections, setDetections] = useState([]);
+  const [alerts, setAlerts] = useState([]);
+  const [historyRecords, setHistoryRecords] = useState([]);
+  const [selectedHistoryIds, setSelectedHistoryIds] = useState(new Set());
+  const [isHistorySelectionMode, setIsHistorySelectionMode] = useState(false);
+  const [isDeletingHistory, setIsDeletingHistory] = useState(false);
+  const [isHistoryVisible, setIsHistoryVisible] = useState(false);
+  const [isRefreshingDetections, setIsRefreshingDetections] = useState(false);
+  const [historyError, setHistoryError] = useState('');
   const [stats, setStats] = useState({ total_pests_logged: 0, species_breakdown: [] });
   const [isConnected, setIsConnected] = useState(false);
+  const [emailAlertsConfigured, setEmailAlertsConfigured] = useState(null);
+  const [emailDeliveryError, setEmailDeliveryError] = useState(false);
+  const [isTestingEmail, setIsTestingEmail] = useState(false);
+  const [emailTestResult, setEmailTestResult] = useState(null);
+  const [isAlertSoundEnabled, setIsAlertSoundEnabled] = useState(false);
   
   // Console state
   const [activeTab, setActiveTab] = useState('video');
@@ -24,9 +37,48 @@ export default function App() {
   ]);
 
   const fileInputRef = useRef(null);
+  const alertSoundRef = useRef(null);
+  const alertSoundEnabledRef = useRef(false);
+  const nextAlertId = useRef(0);
+  const alertTimeouts = useRef(new Map());
+  const totalSpeciesDetections = stats.species_breakdown.reduce(
+    (total, item) => total + item.count,
+    0
+  );
+
+  const dismissAlert = (alertId) => {
+    const timeoutId = alertTimeouts.current.get(alertId);
+    if (timeoutId) {
+      window.clearTimeout(timeoutId);
+      alertTimeouts.current.delete(alertId);
+    }
+    setAlerts((prev) => prev.filter((alert) => alert.id !== alertId));
+  };
 
   const appendLog = (msg) => {
     setConsoleLog((prev) => [...prev.slice(-6), `[${new Date().toLocaleTimeString()}] ${msg}`]);
+  };
+
+  const toggleAlertSound = async () => {
+    const sound = alertSoundRef.current;
+    if (!sound) return;
+
+    if (alertSoundEnabledRef.current) {
+      alertSoundEnabledRef.current = false;
+      sound.pause();
+      sound.currentTime = 0;
+      setIsAlertSoundEnabled(false);
+      return;
+    }
+
+    try {
+      sound.currentTime = 0;
+      await sound.play();
+      alertSoundEnabledRef.current = true;
+      setIsAlertSoundEnabled(true);
+    } catch (err) {
+      console.error('Could not play the pest alert sound:', err);
+    }
   };
 
   const fetchStats = () => {
@@ -41,8 +93,121 @@ export default function App() {
       .catch(err => console.error(err));
   };
 
+  const testEmailAlerts = async () => {
+    setIsTestingEmail(true);
+    setEmailTestResult(null);
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/alerts/test-email', {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.detail || `Test email failed (${res.status})`);
+      }
+      setEmailDeliveryError(false);
+      setEmailTestResult({ success: true, message: `Test email sent to ${data.recipient}.` });
+    } catch (err) {
+      setEmailDeliveryError(true);
+      setEmailTestResult({ success: false, message: err.message || 'Could not send test email.' });
+    } finally {
+      setIsTestingEmail(false);
+    }
+  };
+
+  const loadDetectionHistory = async () => {
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/detections/history?limit=100');
+      if (!res.ok) throw new Error(`Could not load detection history (${res.status})`);
+      setHistoryRecords(await res.json());
+      setSelectedHistoryIds(new Set());
+      setHistoryError('');
+    } catch (err) {
+      setHistoryError(err.message || 'Could not load detection history.');
+    }
+  };
+
+  const toggleHistorySelection = (historyId) => {
+    setSelectedHistoryIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(historyId)) next.delete(historyId);
+      else next.add(historyId);
+      return next;
+    });
+  };
+
+  const toggleAllHistorySelection = () => {
+    const allSelected = historyRecords.length > 0
+      && historyRecords.every((record) => selectedHistoryIds.has(record.history_id));
+    setSelectedHistoryIds(allSelected
+      ? new Set()
+      : new Set(historyRecords.map((record) => record.history_id)));
+  };
+
+  const deleteSelectedHistory = async () => {
+    const historyIds = [...selectedHistoryIds];
+    if (historyIds.length === 0) return;
+    if (!window.confirm(`Permanently delete ${historyIds.length} selected history record${historyIds.length === 1 ? '' : 's'}?`)) return;
+
+    setIsDeletingHistory(true);
+    setHistoryError('');
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/detections/history', {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(historyIds),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Could not delete selected history (${res.status})`);
+      setHistoryRecords((prev) => prev.filter((record) => !selectedHistoryIds.has(record.history_id)));
+      setSelectedHistoryIds(new Set());
+      setIsHistorySelectionMode(false);
+    } catch (err) {
+      setHistoryError(err.message || 'Could not delete selected history.');
+    } finally {
+      setIsDeletingHistory(false);
+    }
+  };
+
+  const archiveAndRefreshDetections = async () => {
+    if (!window.confirm('Archive all current detections to History, then clear the live list?')) return;
+
+    setIsRefreshingDetections(true);
+    setHistoryError('');
+    try {
+      const res = await fetch('http://127.0.0.1:8000/api/detections/archive-and-clear', {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `Could not refresh detections (${res.status})`);
+      setDetections([]);
+      setStats({ total_pests_logged: 0, species_breakdown: [] });
+      fetchStats();
+      await loadDetectionHistory();
+      setIsHistoryVisible(true);
+      appendLog(`Archived ${data.archived_count} detections; live list cleared.`);
+    } catch (err) {
+      setHistoryError(err.message || 'Could not archive detections.');
+    } finally {
+      setIsRefreshingDetections(false);
+    }
+  };
+
   useEffect(() => {
+    alertSoundRef.current = new Audio('/pest-alert.mp3');
+    alertSoundRef.current.preload = 'auto';
+
     fetchStats();
+
+    fetch('http://127.0.0.1:8000/api/health')
+      .then(res => {
+        if (!res.ok) throw new Error(`Backend health check failed (${res.status})`);
+        return res.json();
+      })
+      .then(data => {
+        setEmailAlertsConfigured(data.email_alerts_configured === true);
+        setEmailDeliveryError(Boolean(data.email_alerts?.last_error));
+      })
+      .catch(err => console.error('Could not check email alert status:', err));
 
     const ws = new WebSocket('ws://127.0.0.1:8000/ws/telemetry');
     ws.onopen = () => setIsConnected(true);
@@ -51,12 +216,64 @@ export default function App() {
     ws.onmessage = (event) => {
       const incoming = JSON.parse(event.data);
       setDetections(prev => [incoming, ...prev.slice(0, 19)]);
+      const alertId = ++nextAlertId.current;
+      setAlerts((prev) => [...prev, { ...incoming, id: alertId }]);
+      if (alertSoundEnabledRef.current && alertSoundRef.current) {
+        alertSoundRef.current.currentTime = 0;
+        alertSoundRef.current.play().catch((err) => {
+          console.error('Could not play the pest alert sound:', err);
+        });
+      }
+      alertTimeouts.current.set(
+        alertId,
+        window.setTimeout(() => dismissAlert(alertId), 8000)
+      );
       fetchStats();
       appendLog(`Telemetry Event: #${incoming.track_id} ${incoming.pest_type} detected`);
     };
 
     return () => ws.close();
   }, []);
+
+  useEffect(() => () => {
+    alertTimeouts.current.forEach((timeoutId) => window.clearTimeout(timeoutId));
+    alertTimeouts.current.clear();
+  }, []);
+
+  const alertToasts = (
+    <div className="fixed top-4 right-4 z-50 flex max-h-[calc(100vh-2rem)] w-[min(24rem,calc(100vw-2rem))] flex-col gap-3 overflow-y-auto">
+      {alerts.map((alert) => (
+        <div
+          key={alert.id}
+          role="alert"
+          className="flex items-start gap-3 rounded-xl border border-amber-500/40 bg-slate-900/95 p-4 shadow-xl shadow-black/30 backdrop-blur"
+        >
+          <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+          <div className="min-w-0 flex-1">
+            <p className="text-[10px] font-mono uppercase tracking-widest text-amber-400">Live pest alert</p>
+            <p className="mt-1 text-sm font-semibold text-white">
+              {alert.pest_type || 'Unknown pest'} detected
+            </p>
+            <p className="mt-1 text-xs text-slate-400">
+              Track #{alert.track_id ?? '--'}
+              {typeof alert.confidence === 'number'
+                ? ` · ${(alert.confidence * 100).toFixed(1)}% confidence`
+                : ''}
+              {alert.sensor_id ? ` · ${alert.sensor_id}` : ''}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => dismissAlert(alert.id)}
+            className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-white"
+            aria-label="Dismiss pest alert"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
 
   const handleFileUpload = async (e) => {
     const file = e.target.files[0];
@@ -75,6 +292,10 @@ export default function App() {
           method: 'POST',
           body: formData,
         });
+        if (!res.ok) {
+          const error = await res.json();
+          throw new Error(error.detail || `Video analysis failed (${res.status})`);
+        }
         const data = await res.json();
         setVideoResult(data);
         appendLog(`Video tracking completed. ${data.unique_pests} unique pests registered.`);
@@ -113,6 +334,7 @@ export default function App() {
   if (currentPage === 'landing') {
     return (
       <div className="min-h-screen bg-[#070b14] text-slate-100 font-sans selection:bg-emerald-500 selection:text-black">
+        {alertToasts}
         {/* Navigation Bar */}
         <nav className="max-w-7xl mx-auto px-6 py-6 flex justify-between items-center border-b border-slate-800/60">
           <div className="flex items-center gap-3">
@@ -248,6 +470,8 @@ export default function App() {
   // ==========================================
   return (
     <div className="min-h-screen bg-[#0a0f1d] text-slate-100 p-6 md:p-10 font-sans space-y-8">
+      {alertToasts}
+
       {/* Top Banner */}
       <header className="flex flex-col md:flex-row justify-between items-start md:items-center pb-6 border-b border-slate-800/80 gap-4">
         <div>
@@ -277,20 +501,55 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-3">
-          <a
-            href="http://127.0.0.1:8000/api/export/csv"
-            className="flex items-center gap-2 bg-slate-900/90 hover:bg-slate-800 border border-slate-800 px-3.5 py-2 rounded-lg text-xs font-medium text-slate-300 transition"
+          <button
+            type="button"
+            onClick={toggleAlertSound}
+            aria-pressed={isAlertSoundEnabled}
+            aria-label={isAlertSoundEnabled ? 'Disable alert sound' : 'Enable alert sound'}
+            className={`inline-flex items-center gap-2 rounded-lg border px-3.5 py-2 text-xs font-medium transition ${
+              isAlertSoundEnabled
+                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                : 'border-amber-500/40 bg-amber-500/10 text-amber-200 hover:bg-amber-500/20'
+            }`}
           >
-            <Download className="w-4 h-4 text-slate-400" />
-            Export Telemetry Log
-          </a>
+            <Volume2 className="h-3.5 w-3.5" />
+            {isAlertSoundEnabled ? 'Disable alert sound' : 'Enable alert sound'}
+          </button>
           <div className="flex items-center gap-2.5 bg-slate-900 border border-slate-800 px-3.5 py-2 rounded-lg text-xs">
             <span className={`w-2.5 h-2.5 rounded-full ${isConnected ? 'bg-emerald-400 shadow-[0_0_8px_#10b981]' : 'bg-rose-500'}`} />
             <span className="font-mono text-slate-300">
               {isConnected ? 'HiveMQ Link Online' : 'Offline'}
             </span>
           </div>
+          <div className="flex items-center gap-2.5 bg-slate-900 border border-slate-800 px-3.5 py-2 rounded-lg text-xs">
+            <span className={`w-2.5 h-2.5 rounded-full ${emailAlertsConfigured && !emailDeliveryError ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+            <span className="font-mono text-slate-300">
+              {emailAlertsConfigured === null
+                ? 'Checking email'
+                : emailAlertsConfigured
+                  ? emailDeliveryError
+                    ? 'Email delivery failed'
+                    : 'Email alerts configured'
+                  : 'Email alerts need setup'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={testEmailAlerts}
+            disabled={!emailAlertsConfigured || isTestingEmail}
+            className="rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {isTestingEmail ? 'Sending test...' : 'Send test email'}
+          </button>
         </div>
+        {emailTestResult && (
+          <p
+            role={emailTestResult.success ? 'status' : 'alert'}
+            className={`text-xs ${emailTestResult.success ? 'text-emerald-400' : 'text-rose-400'}`}
+          >
+            {emailTestResult.message}
+          </p>
+        )}
       </header>
 
       {/* Metrics Row */}
@@ -429,12 +688,45 @@ export default function App() {
       </section>
 
       {/* Telemetry Stream & Species Distribution */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <div className="lg:col-span-2 bg-slate-900/60 border border-slate-800/80 rounded-2xl p-6 backdrop-blur">
-          <h2 className="text-base font-semibold text-white flex items-center gap-2 mb-4">
-            <Radio className="w-4 h-4 text-emerald-400" />
-            Live Ingest Stream (MQTT Telemetry)
-          </h2>
+      <div className="space-y-6">
+        <div className="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-6 backdrop-blur">
+          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <Radio className="w-4 h-4 text-emerald-400" />
+              Live Ingest Stream (MQTT Telemetry)
+            </h2>
+            <div className="flex flex-wrap gap-2">
+              <a
+                href="http://127.0.0.1:8000/api/export/csv"
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export telemetry CSV
+              </a>
+              <button
+                type="button"
+                onClick={archiveAndRefreshDetections}
+                disabled={isRefreshingDetections}
+                className="inline-flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isRefreshingDetections ? 'animate-spin' : ''}`} />
+                {isRefreshingDetections ? 'Clearing...' : 'Clear data'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const nextVisible = !isHistoryVisible;
+                  setIsHistoryVisible(nextVisible);
+                  if (nextVisible) loadDetectionHistory();
+                }}
+                className="inline-flex items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-2 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/20"
+              >
+                <History className="h-3.5 w-3.5" />
+                {isHistoryVisible ? 'Hide history' : 'View history'}
+              </button>
+            </div>
+          </div>
+          {historyError && <p role="alert" className="mb-3 text-xs text-rose-400">{historyError}</p>}
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs text-slate-300">
               <thead className="uppercase bg-slate-950/80 text-slate-500 border-b border-slate-800 font-mono">
@@ -475,23 +767,161 @@ export default function App() {
           </div>
         </div>
 
+        {isHistoryVisible && (
+          <div className="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-6 backdrop-blur">
+            <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <h2 className="flex items-center gap-2 text-base font-semibold text-white">
+                <History className="h-4 w-4 text-indigo-400" />
+                Detection History
+              </h2>
+              <a
+                href="http://127.0.0.1:8000/api/export/history.csv"
+                className="inline-flex items-center gap-2 self-start rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700 sm:self-auto"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Export history CSV
+              </a>
+              {isHistorySelectionMode ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={deleteSelectedHistory}
+                    disabled={selectedHistoryIds.size === 0 || isDeletingHistory}
+                    className="inline-flex items-center gap-2 self-start rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50 sm:self-auto"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    {isDeletingHistory ? 'Deleting...' : `Delete${selectedHistoryIds.size ? ` (${selectedHistoryIds.size})` : ''}`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedHistoryIds(new Set());
+                      setIsHistorySelectionMode(false);
+                    }}
+                    disabled={isDeletingHistory}
+                    className="inline-flex items-center self-start rounded-lg border border-slate-700 bg-slate-800/60 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700 disabled:opacity-50 sm:self-auto"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsHistorySelectionMode(true)}
+                  disabled={historyRecords.length === 0}
+                  className="inline-flex items-center gap-2 self-start rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50 sm:self-auto"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Delete
+                </button>
+              )}
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="uppercase bg-slate-950/80 text-slate-500 border-b border-slate-800 font-mono">
+                  <tr>
+                    {isHistorySelectionMode && (
+                      <th className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          aria-label="Select all visible history records"
+                          checked={historyRecords.length > 0
+                            && historyRecords.every((record) => selectedHistoryIds.has(record.history_id))}
+                          onChange={toggleAllHistorySelection}
+                          disabled={historyRecords.length === 0 || isDeletingHistory}
+                          className="h-4 w-4 accent-indigo-500"
+                        />
+                      </th>
+                    )}
+                    <th className="px-4 py-3">Track ID</th>
+                    <th className="px-4 py-3">Species</th>
+                    <th className="px-4 py-3">Confidence</th>
+                    <th className="px-4 py-3">Node</th>
+                    <th className="px-4 py-3">Detected</th>
+                    <th className="px-4 py-3">Archived</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono">
+                  {historyRecords.length === 0 ? (
+                    <tr>
+                      <td colSpan={isHistorySelectionMode ? 7 : 6} className="py-8 text-center font-sans text-slate-600">
+                        No archived detections yet.
+                      </td>
+                    </tr>
+                  ) : historyRecords.map((record) => (
+                    <tr key={record.history_id}>
+                      {isHistorySelectionMode && (
+                        <td className="px-4 py-3">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select history record ${record.history_id}`}
+                            checked={selectedHistoryIds.has(record.history_id)}
+                            onChange={() => toggleHistorySelection(record.history_id)}
+                            disabled={isDeletingHistory}
+                            className="h-4 w-4 accent-indigo-500"
+                          />
+                        </td>
+                      )}
+                      <td className="px-4 py-3 text-indigo-400 font-bold">#{record.track_id}</td>
+                      <td className="px-4 py-3 font-sans capitalize">{record.pest_type}</td>
+                      <td className="px-4 py-3">{record.confidence ? `${(record.confidence * 100).toFixed(1)}%` : '--'}</td>
+                      <td className="px-4 py-3 text-slate-400">{record.sensor_id || 'cam_node_01'}</td>
+                      <td className="px-4 py-3 text-slate-500">
+                        {record.timestamp ? new Date(record.timestamp * 1000).toLocaleString() : '--'}
+                      </td>
+                      <td className="px-4 py-3 text-slate-500">
+                        {record.archived_at ? new Date(record.archived_at * 1000).toLocaleString() : '--'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {historyRecords.length === 100 && (
+                <p className="mt-3 text-[11px] text-slate-500">Showing the 100 most recently archived records.</p>
+              )}
+            </div>
+          </div>
+        )}
+
         <div className="bg-slate-900/60 border border-slate-800/80 rounded-2xl p-6 backdrop-blur">
-          <h2 className="text-base font-semibold text-white flex items-center gap-2 mb-4">
+          <h2 className="text-base font-semibold text-white flex items-center gap-2">
             <Eye className="w-4 h-4 text-indigo-400" />
-            Species Density
+            Pest Activity by Species
           </h2>
-          <div className="space-y-3">
+          <p className="mt-2 mb-4 text-[11px] leading-relaxed text-slate-500">
+            Detection counts indicate pest activity, not the percentage of crop damaged.
+          </p>
+          <div className="overflow-x-auto">
             {stats.species_breakdown.length === 0 ? (
-              <p className="text-xs text-slate-500 font-mono">No historical records.</p>
+              <p className="text-xs text-slate-500 font-mono">No current detections.</p>
             ) : (
-              stats.species_breakdown.map((item, idx) => (
-                <div key={idx} className="bg-slate-950/60 border border-slate-800/80 p-3 rounded-xl flex items-center justify-between">
-                  <span className="text-xs font-medium text-slate-200 capitalize">{item.pest_type}</span>
-                  <span className="bg-slate-900 text-slate-300 text-xs px-2.5 py-0.5 rounded font-mono border border-slate-800">
-                    {item.count} detections
-                  </span>
-                </div>
-              ))
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="uppercase bg-slate-950/80 text-slate-500 border-b border-slate-800 font-mono">
+                  <tr>
+                    <th className="px-3 py-2">Pest species</th>
+                    <th className="px-3 py-2 text-right">Detections</th>
+                    <th className="px-3 py-2 text-right">Share</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60 font-mono">
+                  {stats.species_breakdown.map((item) => (
+                    <tr key={item.pest_type}>
+                      <td className="px-3 py-2 font-sans capitalize">{item.pest_type}</td>
+                      <td className="px-3 py-2 text-right">{item.count}</td>
+                      <td className="px-3 py-2 text-right">
+                        {totalSpeciesDetections
+                          ? `${((item.count / totalSpeciesDetections) * 100).toFixed(1)}%`
+                          : '0.0%'}
+                      </td>
+                    </tr>
+                  ))}
+                  <tr className="border-t border-slate-700 font-semibold text-white">
+                    <td className="px-3 py-2">Total detections</td>
+                    <td className="px-3 py-2 text-right">{totalSpeciesDetections}</td>
+                    <td className="px-3 py-2 text-right">{totalSpeciesDetections ? '100.0%' : '0.0%'}</td>
+                  </tr>
+                </tbody>
+              </table>
             )}
           </div>
         </div>

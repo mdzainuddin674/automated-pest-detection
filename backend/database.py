@@ -1,5 +1,6 @@
 ﻿import aiosqlite
 import os
+import time
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pest_surveillance.db")
 
@@ -11,31 +12,108 @@ async def init_db():
                 track_id INTEGER NOT NULL,
                 pest_type TEXT NOT NULL,
                 confidence REAL NOT NULL,
+                damage_percent REAL,
                 sensor_id TEXT NOT NULL,
                 timestamp REAL NOT NULL
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS detection_history (
+                history_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_detection_id INTEGER NOT NULL,
+                track_id INTEGER NOT NULL,
+                pest_type TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                damage_percent REAL,
+                sensor_id TEXT NOT NULL,
+                timestamp REAL NOT NULL,
+                archived_at REAL NOT NULL
+            )
+        """)
+        async with db.execute("PRAGMA table_info(detections)") as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if "damage_percent" not in columns:
+            await db.execute("ALTER TABLE detections ADD COLUMN damage_percent REAL")
         await db.commit()
 
-async def insert_detection(track_id: int, pest_type: str, confidence: float, sensor_id: str, timestamp: float):
+async def insert_detection(
+    track_id: int,
+    pest_type: str,
+    confidence: float,
+    sensor_id: str,
+    timestamp: float,
+    damage_percent: float | None = None,
+):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
-            INSERT INTO detections (track_id, pest_type, confidence, sensor_id, timestamp)
-            VALUES (?, ?, ?, ?, ?)
-        """, (track_id, pest_type, confidence, sensor_id, timestamp))
+            INSERT INTO detections (track_id, pest_type, confidence, damage_percent, sensor_id, timestamp)
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (track_id, pest_type, confidence, damage_percent, sensor_id, timestamp))
         await db.commit()
 
-async def fetch_recent_detections(limit: int = 50):
+async def fetch_recent_detections(limit: int | None = 50):
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
-        async with db.execute("""
-            SELECT id, track_id, pest_type, confidence, sensor_id, timestamp 
-            FROM detections 
-            ORDER BY id DESC 
-            LIMIT ?
-        """, (limit,)) as cursor:
+        query = """
+            SELECT id, track_id, pest_type, confidence, damage_percent, sensor_id, timestamp
+            FROM detections
+            ORDER BY id DESC
+        """
+        params = ()
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (limit,)
+        async with db.execute(query, params) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+
+async def archive_and_clear_detections():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("BEGIN IMMEDIATE")
+        async with db.execute("""
+            INSERT INTO detection_history (
+                original_detection_id, track_id, pest_type, confidence,
+                damage_percent, sensor_id, timestamp, archived_at
+            )
+            SELECT id, track_id, pest_type, confidence, damage_percent,
+                   sensor_id, timestamp, ?
+            FROM detections
+        """, (time.time(),)) as cursor:
+            archived_count = cursor.rowcount
+        await db.execute("DELETE FROM detections")
+        await db.commit()
+        return archived_count
+
+async def fetch_detection_history(limit: int | None = 100):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        query = """
+            SELECT history_id, original_detection_id, track_id, pest_type,
+                   confidence, sensor_id, timestamp, archived_at
+            FROM detection_history
+            ORDER BY history_id DESC
+        """
+        params = ()
+        if limit is not None:
+            query += " LIMIT ?"
+            params = (limit,)
+        async with db.execute(query, params) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
+
+async def delete_detection_history(history_ids: list[int]):
+    if not history_ids:
+        return 0
+
+    placeholders = ", ".join("?" for _ in history_ids)
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            f"DELETE FROM detection_history WHERE history_id IN ({placeholders})",
+            history_ids,
+        ) as cursor:
+            deleted_count = cursor.rowcount
+        await db.commit()
+        return deleted_count
 
 async def fetch_stats():
     async with aiosqlite.connect(DB_PATH) as db:
